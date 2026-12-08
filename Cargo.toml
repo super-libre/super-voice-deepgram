@@ -2,7 +2,8 @@
 # Standalone Deepgram WASM backend. Depends only on third-party crates — no
 # Super Voice code. Its own workspace root, with its own Cargo.lock.
 #
-# The library is a `wasi:http` component (cdylib) built for wasm32-wasip2; the
+# The library is a `wasi:http` and `super-engine:realtime` component (cdylib)
+# built for wasm32-wasip2 from the WIT in `wit/`; the
 # `rlib` target lets the host integration tests link/run alongside the wasmtime
 # harness that loads the prebuilt component.
 [package]
@@ -20,19 +21,26 @@
 
 [dependencies]
     serde_json = "1.0.150"
-    wasi = "0.14.7"
 
-# Host-only test harness: a minimal wasmtime `wasi:http` host that loads the
-# prebuilt component and drives the /v1 contract against a wiremock upstream
-# (the standalone analog of the daemon's WasmBackend — "mock the daemon").
+# The component's bindings, which only the wasm build compiles.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+    wit-bindgen = "0.46"
+
+# Host-only test harness: a minimal wasmtime host that loads the prebuilt
+# component and drives the /v1 contract against a wiremock upstream, and the
+# realtime session against a tokio-tungstenite one (the standalone analog of
+# the daemon's WasmBackend — "mock the daemon").
 [dev-dependencies]
     anyhow = "1"
+    async-trait = "0.1"
     bytes = "1"
+    futures = "0.3"
     http-body-util = "0.1"
     hound = "3.5"
     hyper = { version = "1", features = ["http1"] }
     serde_json = "1.0.150"
     tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+    tokio-tungstenite = { version = "0.29", default-features = false, features = ["connect", "rustls-tls-webpki-roots"] }
     wasmtime = { version = "48.0.8", features = ["async"] }
     wasmtime-wasi = "48.0.8"
     wasmtime-wasi-http = "48.0.8"

@@ -28,6 +28,11 @@
 [network]
     allowed_hosts = ["api.deepgram.com"]
 
+# Live transcription: `nova-3-realtime` streams over Deepgram's live audio
+# WebSocket through the `super-engine:realtime` interfaces.
+[capabilities]
+    websocket = true
+
 [[secrets]]
     name = "deepgram_api_key"
     label = "Deepgram API key"
@@ -46,6 +51,46 @@
     # nova-3 batch language codes (Deepgram's exact `language=` values, forwarded
     # verbatim), including regional/script variants. Auto-detect is the reserved
     # `language=auto`, which the component maps to Deepgram's `multi` mode.
+    supported_languages = [
+        "ar", "ar-AE", "ar-SA", "ar-QA", "ar-KW", "ar-SY", "ar-LB", "ar-PS", "ar-JO", "ar-EG", "ar-SD", "ar-TD", "ar-MA", "ar-DZ", "ar-TN", "ar-IQ", "ar-IR",
+        "be", "bn", "bs", "bg", "ca",
+        "zh", "zh-CN", "zh-Hans", "zh-TW", "zh-Hant", "zh-HK",
+        "hr", "cs",
+        "da", "da-DK",
+        "nl", "nl-BE",
+        "en", "en-US", "en-AU", "en-GB", "en-IN", "en-NZ",
+        "et", "fi",
+        "fr", "fr-CA",
+        "de", "de-CH",
+        "el",
+        "gu", "gu-IN",
+        "he", "hi", "hu", "id", "it", "ja", "kn",
+        "ko", "ko-KR",
+        "lv", "lt", "mk", "ms", "mr", "no", "fa", "pl",
+        "pt", "pt-BR", "pt-PT",
+        "ro", "ru", "sr", "sk", "sl",
+        "es", "es-419",
+        "sv", "sv-SE",
+        "tl", "ta", "te",
+        "th", "th-TH",
+        "tr", "uk", "ur", "vi",
+    ]
+    supported_devices = ["none"]
+
+[[models]]
+    # Deepgram's `nova-3` on live audio: the component sends it the name
+    # without `-realtime`. Audio streams up while the user speaks, and
+    # Deepgram's interim results come back as live previews, so the final
+    # transcript is ready as soon as the take ends.
+    name = "nova-3-realtime"
+    realtime = true
+    # The vocabulary goes to Deepgram as keyterms, as for `nova-3`.
+    accepts_context = true
+    provider = "deepgram"
+    multilingual = true
+    primary_language = "en"
+    # The same codes as `nova-3`: Deepgram's streaming and batch `nova-3`
+    # take the same languages. Auto-detect is `multi` here too.
     supported_languages = [
         "ar", "ar-AE", "ar-SA", "ar-QA", "ar-KW", "ar-SY", "ar-LB", "ar-PS", "ar-JO", "ar-EG", "ar-SD", "ar-TD", "ar-MA", "ar-DZ", "ar-TN", "ar-IQ", "ar-IR",
         "be", "bn", "bs", "bg", "ca",
