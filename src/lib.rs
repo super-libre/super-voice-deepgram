@@ -1,18 +1,23 @@
 // SPDX-License-Identifier: GPL-3.0-only
-//! Deepgram speech-to-text backend as a `wasi:http` proxy component.
+//! Deepgram speech-to-text backend targeting the `super-engine:realtime` world.
 //!
-//! Implements the Super Voice `/v1` backend contract
-//! (`docs/protocol/backend/contract.md`) by exporting
-//! `wasi:http/incoming-handler` and dispatching on method + path. The
-//! component is stateless: the daemon injects the API key as the
-//! `x-voice-secret-deepgram_api_key` request header and the model as
-//! `x-voice-model`, and the component forwards audio to the Deepgram
-//! transcription API over `wasi:http/outgoing-handler`.
+//! The component exports both halves of that world:
 //!
-//! The `wasi:http` handler compiles only for `wasm32`; the pure helpers
-//! (`header`, `encode_wav`, `parse_base`, `parse_transcript`) build for the
-//! host too, so they are unit-tested natively while the component as a whole is
-//! exercised by the wasmtime harness in `tests/`.
+//! * `wasi:http/incoming-handler` — the Super Voice `/v1` contract
+//!   (`docs/protocol/backend/contract.md`), dispatching on method + path. The
+//!   component is stateless: the daemon injects the API key as the
+//!   `x-voice-secret-deepgram_api_key` request header and the model as
+//!   `x-voice-model`, and the component forwards a recording to Deepgram's
+//!   transcription API over `wasi:http/outgoing-handler`.
+//! * `super-engine:realtime/ws-server` — the realtime WebSocket session
+//!   handler. It bridges a consumer WebSocket to Deepgram's live audio API
+//!   over the daemon-implemented `super-engine:realtime/ws` import, for live
+//!   transcription with previews.
+//!
+//! The `wit-bindgen` handlers compile only for `wasm32`, in [`mod@component`];
+//! the pure helpers build for the host too, so they are unit-tested natively
+//! while the component as a whole is exercised by the wasmtime harness in
+//! `tests/`.
 
 // Casts are intentional in audio/WAV encoding; doc lint trips on brand names.
 #![allow(clippy::cast_possible_truncation, clippy::doc_markdown)]
@@ -184,295 +189,216 @@ pub fn encode_wav(samples: &[f32], sample_rate: u32) -> Vec<u8> {
     buf
 }
 
-// ── wasi:http component (wasm32 only) ───────────────────────────────────────
-#[cfg(target_arch = "wasm32")]
-mod component {
-    use super::{encode_wav, header, keyterms, listen_path, parse_base, parse_transcript};
+// ── realtime helpers (pure; host-compiled + unit-tested) ────────────────────
 
-    use wasi::exports::http::incoming_handler::Guest;
-    use wasi::http::types::{
-        Fields, IncomingBody, IncomingRequest, Method, OutgoingBody, OutgoingRequest,
-        OutgoingResponse, ResponseOutparam, Scheme,
-    };
-    use wasi::io::streams::StreamError;
+/// What a realtime model's name ends in. Deepgram has one `nova-3` for
+/// recordings and live audio alike, so the manifest names its live form
+/// `nova-3-realtime` and the upstream is sent the name without the suffix.
+pub const REALTIME_SUFFIX: &str = "-realtime";
 
-    struct Component;
+/// The model name Deepgram knows: the manifest's, less [`REALTIME_SUFFIX`].
+#[must_use]
+pub fn upstream_model(model: &str) -> &str {
+    model.strip_suffix(REALTIME_SUFFIX).unwrap_or(model)
+}
 
-    impl Guest for Component {
-        fn handle(request: IncomingRequest, outparam: ResponseOutparam) {
-            let (status, body) = route(&request);
-            send_response(outparam, status, &body);
-        }
+/// The live-audio WebSocket URL for one session.
+///
+/// The batch [`listen_path`] plus what a stream needs: interim results, which
+/// are the previews, and the format of the raw audio, PCM16 mono at the
+/// session's rate. The consumer contract spells "detect the language" as an
+/// absent `language`, so no language is Deepgram's `multi`, as the reserved
+/// `auto` is. An `http://` base becomes `ws://`; anything else is `wss://`.
+#[must_use]
+pub fn stream_url(
+    base_url: &str,
+    model: &str,
+    language: Option<&str>,
+    sample_rate: u32,
+    keyterms: &[String],
+) -> String {
+    let (https, authority) = parse_base(base_url);
+    let scheme = if https { "wss" } else { "ws" };
+    let path = listen_path(model, Some(language.unwrap_or("auto")), keyterms);
+    format!(
+        "{scheme}://{authority}{path}&interim_results=true&encoding=linear16&sample_rate={sample_rate}&channels=1"
+    )
+}
+
+/// The message that ends a Deepgram stream: it transcribes the audio it still
+/// holds, sends those results and a `Metadata`, and closes.
+pub const CLOSE_STREAM: &str = r#"{"type":"CloseStream"}"#;
+
+/// Whether a WebSocket close code ends a session as expected: `1000`, a
+/// normal close, or `1005`, a close that carried no code.
+#[must_use]
+pub fn is_normal_close(code: u16) -> bool {
+    matches!(code, 1000 | 1005)
+}
+
+/// Parse the consumer's `start` frame: `{"type":"start","sample_rate":N,
+/// "language":"xx"}`. Requires `type == "start"`; `sample_rate` defaults to
+/// 16000; `language` is optional.
+///
+/// # Errors
+/// Returns an error string when the JSON is invalid or `type != "start"`.
+pub fn parse_start(s: &str) -> Result<(u32, Option<String>), String> {
+    let v: serde_json::Value =
+        serde_json::from_str(s).map_err(|_| "invalid start frame".to_string())?;
+    if v.get("type").and_then(serde_json::Value::as_str) != Some("start") {
+        return Err("invalid start frame".to_string());
     }
-
-    wasi::http::proxy::export!(Component);
-
-    /// Dispatch a `/v1` request to its handler, returning `(status, json_bytes)`.
-    fn route(request: &IncomingRequest) -> (u16, Vec<u8>) {
-        let method = request.method();
-        let full = request.path_with_query().unwrap_or_default();
-        let path = full.split('?').next().unwrap_or("");
-
-        match (&method, path) {
-            (Method::Get, "/v1/ping") => ok(&serde_json::json!({
-                "status": "success", "message": "pong"
-            })),
-            (Method::Get, "/v1/status") => ok(&serde_json::json!({
-                "status": "success", "state": "ready", "device": "cpu"
-            })),
-            (Method::Post, "/v1/load") => (
-                202,
-                to_vec(&serde_json::json!({ "status": "success", "message": "Loading started" })),
-            ),
-            (Method::Post, "/v1/cancel") => ok(&serde_json::json!({
-                "status": "success", "message": "Cancelled"
-            })),
-            (Method::Post, "/v1/transcribe") => transcribe(request),
-            _ => err(404, "not_found"),
-        }
-    }
-
-    /// Handle `POST /v1/transcribe`: read the injected secret/option headers and
-    /// the audio body, forward to Deepgram, and return the transcription.
-    fn transcribe(request: &IncomingRequest) -> (u16, Vec<u8>) {
-        let entries = request.headers().entries();
-        let Some(api_key) = header(&entries, "x-voice-secret-deepgram_api_key") else {
-            return (
-                400,
-                to_vec(&serde_json::json!({
-                    "status": "error",
-                    "message": "missing_secret_deepgram_api_key",
-                    "detail": "Deepgram API key not set. Add it in Settings \u{2192} Models \u{2192} Deepgram.",
-                })),
-            );
-        };
-        // Internal test seam: `base_url` is not a declared manifest option, so
-        // the daemon never sends this header in production — the default is always
-        // used. The round-trip tests inject it to reach a mock upstream.
-        let base_url = header(&entries, "x-voice-option-base_url")
-            .unwrap_or_else(|| "https://api.deepgram.com".to_string());
-        let model = header(&entries, "x-voice-model").unwrap_or_else(|| "nova-3".to_string());
-
-        let Ok(body) = request.consume() else {
-            return err(400, "no_body");
-        };
-        let raw = match read_all(body) {
-            Ok(r) => r,
-            Err(e) => return err(500, &e),
-        };
-        let req: serde_json::Value = match serde_json::from_slice(&raw) {
-            Ok(v) => v,
-            Err(_) => return err(400, "invalid_json"),
-        };
-
-        let Some(audio) = req.get("audio_data").and_then(|v| v.as_array()) else {
-            return err(400, "invalid_audio");
-        };
-        let audio: Vec<f32> = audio
-            .iter()
-            .map(|v| v.as_f64().unwrap_or(0.0) as f32)
-            .collect();
-        let sample_rate = u32::try_from(
-            req.get("sample_rate")
-                .and_then(serde_json::Value::as_u64)
-                .unwrap_or(16000),
-        )
+    let sample_rate = v
+        .get("sample_rate")
+        .and_then(serde_json::Value::as_u64)
+        .and_then(|n| u32::try_from(n).ok())
+        .filter(|&n| n > 0)
         .unwrap_or(16000);
-        let language = req
-            .get("language")
-            .and_then(|v| v.as_str())
-            .map(str::to_string);
+    let language = v
+        .get("language")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string);
+    Ok((sample_rate, language))
+}
 
-        // The user's vocabulary, as keyterms. Read from the headers rather than
-        // the body: it is the daemon's, not the caller's. Deepgram takes terms,
-        // not instructions, so `x-voice-prompt` has nowhere to go.
-        let keyterms = keyterms(header(&entries, "x-voice-vocabulary").as_deref());
+/// `true` if `s` is a JSON object with `type == "stop"`.
+#[must_use]
+pub fn is_stop(s: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(s)
+        .ok()
+        .and_then(|v| v.get("type").and_then(|t| t.as_str().map(|t| t == "stop")))
+        .unwrap_or(false)
+}
 
-        match call_deepgram(
-            &base_url,
-            &api_key,
-            &model,
-            language.as_deref(),
-            &keyterms,
-            &audio,
-            sample_rate,
-        ) {
-            Ok(text) => (
-                200,
-                to_vec(&serde_json::json!({ "status": "success", "transcription": text })),
-            ),
-            Err(detail) => (
-                502,
-                to_vec(&serde_json::json!({
-                    "status": "error", "message": "upstream_error", "detail": detail
-                })),
-            ),
-        }
-    }
+/// Consumer `preview` frame: the transcript so far.
+#[must_use]
+pub fn preview_json(text: &str) -> String {
+    serde_json::json!({ "type": "preview", "text": text }).to_string()
+}
 
-    /// Send the audio to Deepgram's listen API and return the text.
-    ///
-    /// A request carrying keyterms that Deepgram answers with `400` is sent
-    /// again without them. Deepgram refuses the whole request over its
-    /// keyterms, when they run past its 500-token limit for one, which the
-    /// budget in [`keyterms`] makes rare but cannot rule out. A vocabulary it
-    /// will not take should cost the vocabulary, not the recording.
-    fn call_deepgram(
-        base_url: &str,
-        api_key: &str,
-        model: &str,
-        language: Option<&str>,
-        keyterms: &[String],
-        audio: &[f32],
-        sample_rate: u32,
-    ) -> Result<String, String> {
-        let wav = encode_wav(audio, sample_rate);
-        let send = |keyterms: &[String]| {
-            post_listen(
-                base_url,
-                api_key,
-                &listen_path(model, language, keyterms),
-                &wav,
-            )
-        };
-        let (mut status, mut bytes) = send(keyterms)?;
-        if status == 400 && !keyterms.is_empty() {
-            (status, bytes) = send(&[])?;
-        }
-        if !(200..300).contains(&status) {
-            return Err(format!(
-                "status {status}: {}",
-                String::from_utf8_lossy(&bytes)
-            ));
-        }
+/// Consumer `done` frame: the final transcript.
+#[must_use]
+pub fn done_json(text: &str) -> String {
+    serde_json::json!({ "type": "done", "transcription": text }).to_string()
+}
 
-        // Deepgram response: results.channels[0].alternatives[0].transcript
-        parse_transcript(&bytes)
-    }
+/// Consumer `error` frame.
+#[must_use]
+pub fn error_json(msg: &str) -> String {
+    serde_json::json!({ "type": "error", "message": msg }).to_string()
+}
 
-    /// One `POST` of the audio to `path` on the listen API, answered with its
-    /// status and body.
-    fn post_listen(
-        base_url: &str,
-        api_key: &str,
-        path: &str,
-        wav: &[u8],
-    ) -> Result<(u16, Vec<u8>), String> {
-        let (https, authority) = parse_base(base_url);
-        let scheme = if https { Scheme::Https } else { Scheme::Http };
+/// What one message from Deepgram's live audio API means to the session.
+///
+/// Pure classification, kept here rather than in the wasm-only bridge so the
+/// protocol reading is unit-tested on the host. The bridge decides what to
+/// send the consumer; this only says what arrived.
+#[derive(Debug, PartialEq, Eq)]
+pub enum UpstreamEvent {
+    /// Deepgram's current guess at the audio since the last final result. The
+    /// next interim or final result for that audio replaces it.
+    Interim(String),
+    /// Deepgram's settled transcript of a stretch of audio. It never changes,
+    /// and the next results are for the audio after it.
+    Final(String),
+    /// Deepgram reported a failure, with the best message it gave.
+    Error(String),
+    /// `Metadata`, `SpeechStarted`, `UtteranceEnd`, an unknown message type,
+    /// or a frame that is not JSON. Deepgram may add message types, and an
+    /// older backend must keep working, so anything unrecognized is skipped
+    /// rather than treated as a failure.
+    Ignore,
+}
 
-        let headers = Fields::new();
-        headers
-            .append("authorization", format!("Token {api_key}").as_bytes())
-            .map_err(|e| format!("header: {e:?}"))?;
-        headers
-            .append("content-type", b"audio/wav")
-            .map_err(|e| format!("header: {e:?}"))?;
-
-        let request = OutgoingRequest::new(headers);
-        request
-            .set_method(&Method::Post)
-            .map_err(|()| "set_method")?;
-        request
-            .set_scheme(Some(&scheme))
-            .map_err(|()| "set_scheme")?;
-        request
-            .set_authority(Some(&authority))
-            .map_err(|()| "set_authority")?;
-        request
-            .set_path_with_query(Some(path))
-            .map_err(|()| "set_path")?;
-
-        let out_body = request.body().map_err(|()| "request_body")?;
-        let future = wasi::http::outgoing_handler::handle(request, None)
-            .map_err(|e| format!("handle: {e:?}"))?;
-        write_all(&out_body, wav)?;
-        OutgoingBody::finish(out_body, None).map_err(|e| format!("finish: {e:?}"))?;
-
-        let pollable = future.subscribe();
-        pollable.block();
-        let response = future
-            .get()
-            .ok_or("no_response")?
-            .map_err(|()| "future_taken")?
-            .map_err(|e| format!("http: {e:?}"))?;
-
-        let status = response.status();
-        let body = response.consume().map_err(|()| "response_consume")?;
-        Ok((status, read_all(body)?))
-    }
-
-    // ── helpers ─────────────────────────────────────────────────────────────
-
-    fn ok(value: &serde_json::Value) -> (u16, Vec<u8>) {
-        (200, to_vec(value))
-    }
-
-    fn err(status: u16, message: &str) -> (u16, Vec<u8>) {
-        (
-            status,
-            to_vec(&serde_json::json!({ "status": "error", "message": message })),
-        )
-    }
-
-    fn to_vec(value: &serde_json::Value) -> Vec<u8> {
-        serde_json::to_vec(value).unwrap_or_default()
-    }
-
-    /// Drain an incoming body to bytes.
-    fn read_all(body: IncomingBody) -> Result<Vec<u8>, String> {
-        let stream = body.stream().map_err(|()| "no_stream".to_string())?;
-        let mut out = Vec::new();
-        loop {
-            match stream.blocking_read(65536) {
-                Ok(chunk) => out.extend_from_slice(&chunk),
-                Err(StreamError::Closed) => break,
-                Err(StreamError::LastOperationFailed(_)) => return Err("read_failed".to_string()),
+/// Classify one upstream JSON message.
+#[must_use]
+pub fn classify_upstream_event(s: &str) -> UpstreamEvent {
+    let Ok(v) = serde_json::from_str::<serde_json::Value>(s) else {
+        return UpstreamEvent::Ignore;
+    };
+    match v
+        .get("type")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+    {
+        "Results" => {
+            let Some(text) = v["channel"]["alternatives"]
+                .get(0)
+                .and_then(|alt| alt["transcript"].as_str())
+            else {
+                return UpstreamEvent::Ignore;
+            };
+            let text = text.trim().to_string();
+            if v["is_final"].as_bool() == Some(true) {
+                UpstreamEvent::Final(text)
+            } else {
+                UpstreamEvent::Interim(text)
             }
         }
-        drop(stream);
-        let _ = IncomingBody::finish(body);
-        Ok(out)
-    }
-
-    /// Write all bytes to an outgoing body in ≤4096-byte flushes.
-    fn write_all(body: &OutgoingBody, data: &[u8]) -> Result<(), String> {
-        let stream = body.write().map_err(|()| "write_stream".to_string())?;
-        for chunk in data.chunks(4096) {
-            stream
-                .blocking_write_and_flush(chunk)
-                .map_err(|_| "write_failed".to_string())?;
+        "Error" => {
+            let msg = ["description", "message", "variant"]
+                .iter()
+                .find_map(|k| v[k].as_str().filter(|m| !m.is_empty()))
+                .unwrap_or("upstream error");
+            UpstreamEvent::Error(msg.to_string())
         }
-        drop(stream);
-        Ok(())
-    }
-
-    /// Build the response and hand it to the outparam.
-    fn send_response(outparam: ResponseOutparam, status: u16, body_bytes: &[u8]) {
-        let headers = Fields::new();
-        let _ = headers.append("content-type", b"application/json");
-        let response = OutgoingResponse::new(headers);
-        let _ = response.set_status_code(status);
-        let Ok(body) = response.body() else {
-            ResponseOutparam::set(outparam, Ok(response));
-            return;
-        };
-        ResponseOutparam::set(outparam, Ok(response));
-        if let Ok(stream) = body.write() {
-            for chunk in body_bytes.chunks(4096) {
-                let _ = stream.blocking_write_and_flush(chunk);
-            }
-            drop(stream);
-        }
-        let _ = OutgoingBody::finish(body, None);
+        _ => UpstreamEvent::Ignore,
     }
 }
+
+/// The transcript of a live session as Deepgram builds it: the final results
+/// so far, in order, and the interim guess at the audio after them.
+#[derive(Debug, Default)]
+pub struct Transcript {
+    finals: Vec<String>,
+    interim: String,
+}
+
+impl Transcript {
+    /// Take an interim result. Returns whether the text changed.
+    pub fn interim(&mut self, text: String) -> bool {
+        if self.interim == text {
+            return false;
+        }
+        self.interim = text;
+        true
+    }
+
+    /// Take a final result, which replaces the interim guess for its audio.
+    /// Returns whether the text changed.
+    pub fn finalize(&mut self, text: String) -> bool {
+        let before = self.text();
+        self.interim.clear();
+        if !text.is_empty() {
+            self.finals.push(text);
+        }
+        self.text() != before
+    }
+
+    /// The whole transcript: every final result, then the interim one.
+    #[must_use]
+    pub fn text(&self) -> String {
+        self.finals
+            .iter()
+            .chain(std::iter::once(&self.interim))
+            .filter(|t| !t.is_empty())
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+}
+
+// ── wasi:http + super-engine:realtime component (wasm32 only) ───────────────
+#[cfg(target_arch = "wasm32")]
+mod component;
 
 #[cfg(test)]
 mod tests {
     use super::{
-        MAX_KEYTERM_BYTES, MAX_KEYTERMS, encode_wav, header, keyterms, listen_path, parse_base,
-        parse_transcript, query_escape,
+        MAX_KEYTERM_BYTES, MAX_KEYTERMS, Transcript, UpstreamEvent, classify_upstream_event,
+        done_json, encode_wav, error_json, header, is_normal_close, is_stop, keyterms, listen_path,
+        parse_base, parse_start, parse_transcript, preview_json, query_escape, stream_url,
+        upstream_model,
     };
 
     /// A header is found under its `x-voice-` name first, and then under its
@@ -621,5 +547,194 @@ mod tests {
         let min = i16::from_le_bytes([wav[48], wav[49]]);
         assert_eq!(max, i16::MAX);
         assert_eq!(min, -i16::MAX);
+    }
+
+    /// The live model is Deepgram's own `nova-3`; any other name passes as is.
+    #[test]
+    fn the_realtime_model_is_sent_as_deepgrams_own() {
+        assert_eq!(upstream_model("nova-3-realtime"), "nova-3");
+        assert_eq!(upstream_model("nova-3"), "nova-3");
+        assert_eq!(upstream_model("realtime"), "realtime");
+    }
+
+    /// The stream URL is the batch one plus interim results and the raw audio
+    /// format, over `wss://` for an `https://` base and `ws://` for `http://`.
+    #[test]
+    fn the_stream_url_carries_the_audio_format_and_interim_results() {
+        assert_eq!(
+            stream_url("https://api.deepgram.com", "nova-3", Some("en"), 16000, &[]),
+            "wss://api.deepgram.com/v1/listen?model=nova-3&smart_format=true&language=en\
+             &interim_results=true&encoding=linear16&sample_rate=16000&channels=1"
+        );
+        assert_eq!(
+            stream_url(
+                "http://127.0.0.1:9/",
+                "nova-3",
+                Some("es-419"),
+                48000,
+                &["Super Libre".to_string()]
+            ),
+            "ws://127.0.0.1:9/v1/listen?model=nova-3&smart_format=true&language=es-419\
+             &keyterm=Super%20Libre&interim_results=true&encoding=linear16&sample_rate=48000&channels=1"
+        );
+    }
+
+    /// The consumer contract spells "detect the language" as no language, so
+    /// no language and the reserved `auto` are both Deepgram's `multi`.
+    #[test]
+    fn a_stream_without_a_language_detects_it() {
+        for language in [None, Some("auto")] {
+            let url = stream_url("https://api.deepgram.com", "nova-3", language, 16000, &[]);
+            assert!(url.contains("&language=multi&"), "{url}");
+        }
+    }
+
+    #[test]
+    fn the_start_frame_gives_the_rate_and_the_language() {
+        assert_eq!(
+            parse_start(r#"{"type":"start","sample_rate":48000,"language":"fr"}"#),
+            Ok((48000, Some("fr".to_string())))
+        );
+        // The rate defaults to 16 kHz, a zero rate included; the language is
+        // optional.
+        assert_eq!(parse_start(r#"{"type":"start"}"#), Ok((16000, None)));
+        assert_eq!(
+            parse_start(r#"{"type":"start","sample_rate":0}"#),
+            Ok((16000, None))
+        );
+        assert!(parse_start(r#"{"type":"stop"}"#).is_err());
+        assert!(parse_start("not json").is_err());
+    }
+
+    #[test]
+    fn a_stop_frame_is_recognized() {
+        assert!(is_stop(r#"{"type":"stop"}"#));
+        assert!(!is_stop(r#"{"type":"start"}"#));
+        assert!(!is_stop("stop"));
+    }
+
+    #[test]
+    fn the_consumer_frames_follow_the_contract() {
+        let preview: serde_json::Value = serde_json::from_str(&preview_json("hel")).unwrap();
+        assert_eq!(
+            preview,
+            serde_json::json!({ "type": "preview", "text": "hel" })
+        );
+        let done: serde_json::Value = serde_json::from_str(&done_json("hello")).unwrap();
+        assert_eq!(
+            done,
+            serde_json::json!({ "type": "done", "transcription": "hello" })
+        );
+        let error: serde_json::Value = serde_json::from_str(&error_json("bad")).unwrap();
+        assert_eq!(
+            error,
+            serde_json::json!({ "type": "error", "message": "bad" })
+        );
+    }
+
+    #[test]
+    fn only_a_normal_close_ends_a_stream_as_expected() {
+        assert!(is_normal_close(1000));
+        assert!(is_normal_close(1005));
+        assert!(!is_normal_close(1008));
+        assert!(!is_normal_close(1011));
+    }
+
+    /// A `Results` message is interim or final by its `is_final`, and its
+    /// text is the first alternative's transcript.
+    #[test]
+    fn results_classify_by_is_final() {
+        let results = |text: &str, is_final: bool| {
+            serde_json::json!({
+                "type": "Results",
+                "is_final": is_final,
+                "speech_final": false,
+                "channel": { "alternatives": [{ "transcript": text, "confidence": 0.9 }] },
+            })
+            .to_string()
+        };
+        assert_eq!(
+            classify_upstream_event(&results("hello wor", false)),
+            UpstreamEvent::Interim("hello wor".to_string())
+        );
+        assert_eq!(
+            classify_upstream_event(&results("Hello world. ", true)),
+            UpstreamEvent::Final("Hello world.".to_string())
+        );
+        // A message without `is_final` is not settled.
+        assert_eq!(
+            classify_upstream_event(
+                r#"{"type":"Results","channel":{"alternatives":[{"transcript":"hi"}]}}"#
+            ),
+            UpstreamEvent::Interim("hi".to_string())
+        );
+    }
+
+    #[test]
+    fn errors_surface_the_best_message_available() {
+        assert_eq!(
+            classify_upstream_event(
+                r#"{"type":"Error","variant":"DATA-0000","description":"Bad audio.","message":""}"#
+            ),
+            UpstreamEvent::Error("Bad audio.".to_string())
+        );
+        assert_eq!(
+            classify_upstream_event(r#"{"type":"Error","variant":"NET-0001"}"#),
+            UpstreamEvent::Error("NET-0001".to_string())
+        );
+        assert_eq!(
+            classify_upstream_event(r#"{"type":"Error"}"#),
+            UpstreamEvent::Error("upstream error".to_string())
+        );
+    }
+
+    #[test]
+    fn other_and_malformed_messages_are_skipped() {
+        for s in [
+            r#"{"type":"Metadata","request_id":"x"}"#,
+            r#"{"type":"SpeechStarted"}"#,
+            r#"{"type":"UtteranceEnd"}"#,
+            r#"{"type":"Results","channel":{"alternatives":[]}}"#,
+            r#"{"no":"type"}"#,
+            "not json",
+        ] {
+            assert_eq!(classify_upstream_event(s), UpstreamEvent::Ignore, "{s}");
+        }
+    }
+
+    /// An interim result is replaced by the next one and by the final result
+    /// for its audio; final results accumulate in order.
+    #[test]
+    fn the_transcript_keeps_finals_and_replaces_the_interim() {
+        let mut t = Transcript::default();
+        assert!(t.interim("hello".to_string()));
+        assert_eq!(t.text(), "hello");
+        assert!(t.interim("hello wor".to_string()));
+        assert_eq!(t.text(), "hello wor");
+        assert!(t.finalize("Hello world.".to_string()));
+        assert_eq!(t.text(), "Hello world.");
+        assert!(t.interim("how are".to_string()));
+        assert_eq!(t.text(), "Hello world. how are");
+        assert!(t.finalize("How are you?".to_string()));
+        assert_eq!(t.text(), "Hello world. How are you?");
+    }
+
+    /// A result that changes nothing says so, and the session sends no
+    /// preview for it.
+    #[test]
+    fn a_result_that_changes_nothing_is_not_news() {
+        let mut t = Transcript::default();
+        assert!(!t.interim(String::new()));
+        assert!(!t.finalize(String::new()));
+        assert!(t.interim("hi".to_string()));
+        assert!(!t.interim("hi".to_string()));
+        // A final result matching the interim one settles it without changing
+        // the text.
+        assert!(!t.finalize("hi".to_string()));
+        assert_eq!(t.text(), "hi");
+        // An empty final result clears an interim guess that came to nothing.
+        assert!(t.interim("uh".to_string()));
+        assert!(t.finalize(String::new()));
+        assert_eq!(t.text(), "hi");
     }
 }

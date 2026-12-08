@@ -1,5 +1,10 @@
 /target
 
+# Build artifact staged by `just stage` under the entrypoint name `backend.toml`
+# declares. A local, installable copy of the component — never committed; the
+# release workflow builds its own from source.
+/deepgram.wasm
+
 # Coverage artifacts (cargo-llvm-cov). `just coverage-lcov` writes lcov.info to
 # the repo root; the HTML report lives under target/. Profiles can land in CWD.
 /lcov.info
