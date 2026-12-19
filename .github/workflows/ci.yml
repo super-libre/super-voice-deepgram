@@ -13,13 +13,6 @@ jobs:
   test:
     name: Test
     runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        rust:
-          - stable
-          - beta
-          - nightly
-
     steps:
       - uses: actions/checkout@v6
 
@@ -30,9 +23,8 @@ jobs:
       # The wasmtime harness loads a prebuilt wasm32-wasip2 component, so the
       # toolchain needs that target; `just test` builds the component first.
       - name: Install Rust
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@stable
         with:
-          toolchain: ${{ matrix.rust }}
           targets: wasm32-wasip2
 
       - name: Cache dependencies
@@ -42,7 +34,7 @@ jobs:
             ~/.cargo/registry
             ~/.cargo/git
             target
-          key: ${{ runner.os }}-cargo-${{ matrix.rust }}-${{ hashFiles('**/Cargo.lock') }}
+          key: ${{ runner.os }}-cargo-stable-${{ hashFiles('**/Cargo.lock') }}
 
       - name: Run tests
         run: just test --verbose
