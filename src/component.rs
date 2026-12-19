@@ -26,7 +26,9 @@ use wasi::http::types::{
 };
 use wasi::io::streams::StreamError;
 
-use crate::{encode_wav, header, keyterms, listen_path, parse_base, parse_transcript};
+use crate::{
+    encode_wav, header, keyterms, listen_path, parse_base, parse_result, wants_words, words_json,
+};
 
 mod realtime;
 
@@ -118,6 +120,10 @@ fn transcribe(request: &IncomingRequest) -> (u16, Vec<u8>) {
         .get("language")
         .and_then(|v| v.as_str())
         .map(str::to_string);
+    // Words cost nothing extra here (Deepgram always sends them), but the
+    // contract sends them only when asked, so an old daemon's response is
+    // what it always was.
+    let want_words = wants_words(req.get("options").and_then(|o| o.get("words")));
 
     // The user's vocabulary, as keyterms. Read from the headers rather than
     // the body: it is the daemon's, not the caller's. Deepgram takes terms,
@@ -132,11 +138,16 @@ fn transcribe(request: &IncomingRequest) -> (u16, Vec<u8>) {
         &keyterms,
         &audio,
         sample_rate,
-    ) {
-        Ok(text) => (
-            200,
-            to_vec(&serde_json::json!({ "status": "success", "transcription": text })),
-        ),
+    )
+    .and_then(|bytes| parse_result(&bytes, want_words))
+    {
+        Ok((text, words)) => {
+            let mut body = serde_json::json!({ "status": "success", "transcription": text });
+            if let Some(words) = words {
+                body["words"] = words_json(&words);
+            }
+            (200, to_vec(&body))
+        }
         Err(detail) => (
             502,
             to_vec(&serde_json::json!({
@@ -160,7 +171,7 @@ fn base_url(entries: &[(String, Vec<u8>)]) -> String {
     header(entries, "x-voice-option-base_url").unwrap_or_else(|| DEFAULT_BASE_URL.to_string())
 }
 
-/// Send the audio to Deepgram's listen API and return the text.
+/// Send the audio to Deepgram's listen API and return its answer's body.
 ///
 /// A request carrying keyterms that Deepgram answers with `400` is sent
 /// again without them. Deepgram refuses the whole request over its
@@ -175,7 +186,7 @@ fn call_deepgram(
     keyterms: &[String],
     audio: &[f32],
     sample_rate: u32,
-) -> Result<String, String> {
+) -> Result<Vec<u8>, String> {
     let wav = encode_wav(audio, sample_rate);
     let send = |keyterms: &[String]| {
         post_listen(
@@ -196,8 +207,9 @@ fn call_deepgram(
         ));
     }
 
-    // Deepgram response: results.channels[0].alternatives[0].transcript
-    parse_transcript(&bytes)
+    // Deepgram response: results.channels[0].alternatives[0].transcript,
+    // and its `words` beside it, read by `parse_result`.
+    Ok(bytes)
 }
 
 /// One `POST` of the audio to `path` on the listen API, answered with its

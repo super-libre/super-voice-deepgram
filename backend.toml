@@ -16,7 +16,10 @@
     version = "0.3.0"
     kind = "wasm"
     entrypoint = "deepgram.wasm"
-    contract = "v1"
+    # v5: both models report how sure they are of each word. Super Voice 0.4.0
+    # is the first daemon to read it.
+    contract = "v5"
+    product = "super-voice"
     license = "GPL-3.0-only"
     description = "Cloud speech-to-text via the Deepgram API."
 
@@ -45,6 +48,10 @@
     # `x-voice-vocabulary`. The vocabulary goes to Deepgram as keyterms.
     # Deepgram takes terms, not instructions, so the prompt is not sent.
     accepts_context = true
+    # When the daemon asks, each word comes back with Deepgram's own
+    # `confidence`, as Deepgram sends it. Deepgram gives no per-word
+    # alternatives.
+    reports_word_confidence = true
     provider = "deepgram"
     multilingual = true
     primary_language = "en"
@@ -86,6 +93,10 @@
     realtime = true
     # The vocabulary goes to Deepgram as keyterms, as for `nova-3`.
     accepts_context = true
+    # When the daemon asks, each word comes back with Deepgram's own
+    # `confidence`, as Deepgram sends it. Deepgram gives no per-word
+    # alternatives.
+    reports_word_confidence = true
     provider = "deepgram"
     multilingual = true
     primary_language = "en"

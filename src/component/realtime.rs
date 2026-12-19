@@ -54,7 +54,11 @@ fn run(headers: &[(String, Vec<u8>)], consumer: &ConsumerStream) -> Result<(), W
     // 1. Read and validate the consumer's `start` frame. Deepgram takes the
     //    audio format and the language in the URL, so they must be known
     //    before connecting.
-    let (sample_rate, language) = match consumer.recv()? {
+    let crate::Start {
+        sample_rate,
+        language,
+        words: want_words,
+    } = match consumer.recv()? {
         WsFrame::Text(s) => match crate::parse_start(&s) {
             Ok(start) => start,
             Err(e) => {
@@ -124,7 +128,9 @@ fn run(headers: &[(String, Vec<u8>)], consumer: &ConsumerStream) -> Result<(), W
                 Input::Failed => return Ok(()),
             }
         }
-        if ready.contains(&UPSTREAM) && read_upstream(&upstream, consumer, &mut transcript) {
+        if ready.contains(&UPSTREAM)
+            && read_upstream(&upstream, consumer, &mut transcript, want_words)
+        {
             // The upstream finished or failed while the consumer was still
             // sending. Nothing further can change the outcome.
             let _ = consumer.close();
@@ -134,7 +140,7 @@ fn run(headers: &[(String, Vec<u8>)], consumer: &ConsumerStream) -> Result<(), W
 
     // 4. The input is closed, so only the upstream can still speak. Read it to
     //    completion without polling a consumer that has nothing left to say.
-    while !read_upstream(&upstream, consumer, &mut transcript) {}
+    while !read_upstream(&upstream, consumer, &mut transcript, want_words) {}
     let _ = consumer.close();
     Ok(())
 }
@@ -178,12 +184,17 @@ fn forward_consumer_frame(consumer: &ConsumerStream, upstream: &WsStream) -> Inp
 
 /// Read one upstream frame and relay what it means to the consumer. Returns
 /// `true` when the session is over (the upstream closed or failed), `false`
-/// to keep reading.
+/// to keep reading. The `done` frame carries the words when `want_words`.
 fn read_upstream(
     upstream: &WsStream,
     consumer: &ConsumerStream,
     transcript: &mut Transcript,
+    want_words: bool,
 ) -> bool {
+    let done = |transcript: &Transcript| {
+        let words = if want_words { transcript.words() } else { None };
+        crate::done_json(&transcript.text(), words)
+    };
     match upstream.recv() {
         Ok(WsFrame::Text(s)) => handle_upstream_event(&s, consumer, transcript),
         Ok(WsFrame::Binary(_)) => false, // Deepgram sends JSON text; ignore binary
@@ -192,7 +203,7 @@ fn read_upstream(
             // close, with nothing heard, is a failure worth naming; with words
             // heard, the words are kept.
             if crate::is_normal_close(close.code) || !transcript.text().is_empty() {
-                let _ = consumer.send_text(&crate::done_json(&transcript.text()));
+                let _ = consumer.send_text(&done(transcript));
             } else {
                 let _ = consumer.send_text(&crate::error_json(&format!(
                     "upstream closed: {} {}",
@@ -202,7 +213,7 @@ fn read_upstream(
             true
         }
         Err(WsError::Closed) => {
-            let _ = consumer.send_text(&crate::done_json(&transcript.text()));
+            let _ = consumer.send_text(&done(transcript));
             true
         }
         Err(e) => {
@@ -217,7 +228,7 @@ fn read_upstream(
 fn handle_upstream_event(s: &str, consumer: &ConsumerStream, transcript: &mut Transcript) -> bool {
     let changed = match crate::classify_upstream_event(s) {
         UpstreamEvent::Interim(text) => transcript.interim(text),
-        UpstreamEvent::Final(text) => transcript.finalize(text),
+        UpstreamEvent::Final(text, words) => transcript.finalize(text, words),
         UpstreamEvent::Error(msg) => {
             let _ = consumer.send_text(&crate::error_json(&msg));
             return true;

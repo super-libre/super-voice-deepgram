@@ -71,7 +71,24 @@ struct Seen {
     audio: Vec<u8>,
 }
 
+/// A live `Results` message, its words as Deepgram sends them with smart
+/// formatting on: one per transcript word, `punctuated_word` as written, and
+/// each with a confidence 0.5 lower than the one before it, from 0.9.
 fn results(text: &str, is_final: bool) -> WsMessage {
+    let words: Vec<_> = text
+        .split_whitespace()
+        .enumerate()
+        .map(|(i, punctuated)| {
+            let at = f64::from(u32::try_from(i).unwrap()) * 0.5;
+            serde_json::json!({
+                "word": punctuated.trim_end_matches('.').to_lowercase(),
+                "punctuated_word": punctuated,
+                "confidence": 0.9 - at,
+                "start": at,
+                "end": at + 0.5,
+            })
+        })
+        .collect();
     WsMessage::Text(
         serde_json::json!({
             "type": "Results",
@@ -80,7 +97,7 @@ fn results(text: &str, is_final: bool) -> WsMessage {
             "start": 0.0,
             "is_final": is_final,
             "speech_final": is_final,
-            "channel": { "alternatives": [{ "transcript": text, "confidence": 0.99 }] },
+            "channel": { "alternatives": [{ "transcript": text, "confidence": 0.99, "words": words }] },
         })
         .to_string()
         .into(),
@@ -269,6 +286,11 @@ async fn a_take_is_streamed_and_finalized() {
     let done = of_type(&frames, "done");
     assert_eq!(done.len(), 1, "{frames:?}");
     assert_eq!(done[0]["transcription"], "Hello world.");
+    // Not asked for words: the done frame is what it always was.
+    assert_eq!(
+        done[0],
+        &serde_json::json!({ "type": "done", "transcription": "Hello world." })
+    );
     assert!(of_type(&frames, "error").is_empty(), "{frames:?}");
 
     let seen = seen.lock().unwrap();
@@ -496,5 +518,38 @@ async fn a_bad_start_frame_is_refused() {
     assert_eq!(
         seen.lock().unwrap().handshakes,
         Vec::<(String, String)>::new()
+    );
+}
+
+/// Asked for words in the `start` frame, with `true`, the `done` frame
+/// carries the final results' words, each a `text` and a `confidence` and
+/// nothing else; the interim result's words are not kept.
+#[tokio::test]
+async fn asked_for_words_the_done_frame_carries_them() {
+    let _path = component_or_skip!();
+    let (authority, _seen) = start_mock(Upstream::Finalizes, false).await;
+    let backend = backend(&authority, &[], true);
+
+    let start = r#"{"type":"start","sample_rate":16000,"language":"en","words":true}"#;
+    let frames = run_take(&backend, start).await;
+    let done = of_type(&frames, "done");
+    assert_eq!(done.len(), 1, "{frames:?}");
+    assert_eq!(
+        done[0],
+        &serde_json::json!({
+            "type": "done",
+            "transcription": "Hello world.",
+            "words": [
+                { "text": "Hello", "confidence": 0.9 },
+                { "text": "world.", "confidence": 0.4 },
+            ],
+        })
+    );
+    // Previews never carry words.
+    assert!(
+        of_type(&frames, "preview")
+            .iter()
+            .all(|f| f.get("words").is_none()),
+        "{frames:?}"
     );
 }

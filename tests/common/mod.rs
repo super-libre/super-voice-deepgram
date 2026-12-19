@@ -771,6 +771,39 @@ impl WasmBackend {
         }
     }
 
+    /// `POST /v1/transcribe` with a whole request body of the caller's own,
+    /// answered with the status and the body's bytes exactly as the backend
+    /// sent them.
+    ///
+    /// # Errors
+    /// Returns an error if the component cannot be invoked.
+    pub async fn transcribe_raw(&self, payload: &serde_json::Value) -> Result<(u16, Vec<u8>)> {
+        let mut headers = self.transcribe_headers.clone();
+        headers.push(("x-voice-model".to_string(), self.model_id.clone()));
+        self.invoke(
+            "POST",
+            "/v1/transcribe",
+            &headers,
+            serde_json::to_vec(payload)?,
+        )
+        .await
+    }
+
+    /// `POST /v1/transcribe` with a whole request body of the caller's own,
+    /// answered with the status and the parsed JSON body as the backend sent
+    /// them, every field included.
+    ///
+    /// # Errors
+    /// Returns an error if the component cannot be invoked or returns non-JSON.
+    pub async fn transcribe_json(
+        &self,
+        payload: &serde_json::Value,
+    ) -> Result<(u16, serde_json::Value)> {
+        let (status, resp) = self.transcribe_raw(payload).await?;
+        let json = serde_json::from_slice(&resp).context("parsing backend transcribe response")?;
+        Ok((status, json))
+    }
+
     /// Run one consumer realtime session: instantiate the component and invoke
     /// its `super-engine:realtime/ws-server.handle` export with the injected
     /// headers and a host-owned consumer stream. Returns when the guest's
