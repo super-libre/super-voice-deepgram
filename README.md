@@ -19,7 +19,10 @@ Deepgram takes terms, not instructions, so your prompt is not sent.
   WebSocket, and shows Deepgram's interim results as live previews. It is the
   same Deepgram model, `nova-3`.
 
-Both take the same languages and the same vocabulary.
+Both take the same languages and the same vocabulary. When Super Voice asks,
+both also send each word's
+[confidence](https://developers.deepgram.com/docs/confidence), so a
+post-processor can tell which words Deepgram was unsure of.
 
 ## What it is
 
